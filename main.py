@@ -1,29 +1,29 @@
-import asyncio
 from contextlib import closing
 import json
 import os
 import sqlite3
+import sys
 import tempfile
+import aiosqlite
 from fastmcp import FastMCP
 
-# Use temporary directory which should be writable in cloud containers
+# Use temporary directory which should be writable
 TEMP_DIR = tempfile.gettempdir()
 os.makedirs(TEMP_DIR, exist_ok=True)
 DB_PATH = os.path.join(TEMP_DIR, "expenses.db")
 CATEGORIES_PATH = os.path.join(os.path.dirname(__file__), "categories.json")
 
-print(f"Database path: {DB_PATH}")
+print(f"Database path: {DB_PATH}", file=sys.stderr)
 
 mcp = FastMCP("ExpenseTracker")
 
 
-def init_db():
-    """Initialize the SQLite database and verify write access."""
+def init_db():  # Keep as sync for initialization
     try:
-        with closing(sqlite3.connect(DB_PATH)) as conn:
-            with conn:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("""
+        with closing(sqlite3.connect(DB_PATH)) as c:
+            with c:
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("""
                     CREATE TABLE IF NOT EXISTS expenses(
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         date TEXT NOT NULL,
@@ -34,13 +34,11 @@ def init_db():
                     )
                 """)
                 # Test write access
-                conn.execute(
-                    "INSERT OR IGNORE INTO expenses(date, amount, category) VALUES ('2000-01-01', 0, 'test')"
-                )
-                conn.execute("DELETE FROM expenses WHERE category = 'test'")
-            print("Database initialized successfully with write access")
+                c.execute("INSERT OR IGNORE INTO expenses(date, amount, category) VALUES ('2000-01-01', 0, 'test')")
+                c.execute("DELETE FROM expenses WHERE category = 'test'")
+            print("Database initialized successfully with write access", file=sys.stderr)
     except Exception as e:
-        print(f"Database initialization error: {e}")
+        print(f"Database initialization error: {e}", file=sys.stderr)
         raise
 
 
@@ -48,59 +46,24 @@ def init_db():
 init_db()
 
 
-def _insert_expense(date, amount, category, subcategory, note):
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        with conn:
-            cur = conn.execute(
+@mcp.tool()
+async def add_expense(
+    date: str,
+    amount: float,
+    category: str,
+    subcategory: str = "",
+    note: str = "",
+) -> dict:
+    '''Add a new expense entry to the database.'''
+    try:
+        async with aiosqlite.connect(DB_PATH) as c:
+            cur = await c.execute(
                 "INSERT INTO expenses(date, amount, category, subcategory, note) VALUES (?,?,?,?,?)",
                 (date, amount, category, subcategory, note),
             )
-            return cur.lastrowid
-
-
-def _query_expenses(start_date, end_date):
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        cur = conn.execute(
-            """
-            SELECT id, date, amount, category, subcategory, note
-            FROM expenses
-            WHERE date BETWEEN ? AND ?
-            ORDER BY date DESC, id DESC
-            """,
-            (start_date, end_date),
-        )
-        cols = [d[0] for d in cur.description]
-        return [dict(zip(cols, r)) for r in cur.fetchall()]
-
-
-def _summarize_expenses(start_date, end_date, category):
-    query = """
-        SELECT category, SUM(amount) AS total_amount, COUNT(*) as count
-        FROM expenses
-        WHERE date BETWEEN ? AND ?
-    """
-    params = [start_date, end_date]
-
-    if category:
-        query += " AND category = ?"
-        params.append(category)
-
-    query += " GROUP BY category ORDER BY total_amount DESC"
-
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        cur = conn.execute(query, params)
-        cols = [d[0] for d in cur.description]
-        return [dict(zip(cols, r)) for r in cur.fetchall()]
-
-
-@mcp.tool()
-async def add_expense(date, amount, category, subcategory="", note=""):
-    '''Add a new expense entry to the database.'''
-    try:
-        expense_id = await asyncio.to_thread(
-            _insert_expense, date, amount, category, subcategory, note
-        )
-        return {"status": "success", "id": expense_id, "message": "Expense added successfully"}
+            expense_id = cur.lastrowid
+            await c.commit()
+            return {"status": "success", "id": expense_id, "message": "Expense added successfully"}
     except Exception as e:
         if "readonly" in str(e).lower():
             return {"status": "error", "message": "Database is in read-only mode. Check file permissions."}
@@ -108,25 +71,56 @@ async def add_expense(date, amount, category, subcategory="", note=""):
 
 
 @mcp.tool()
-async def list_expenses(start_date, end_date):
+async def list_expenses(start_date: str, end_date: str) -> list[dict] | dict:
     '''List expense entries within an inclusive date range.'''
     try:
-        return await asyncio.to_thread(_query_expenses, start_date, end_date)
+        async with aiosqlite.connect(DB_PATH) as c:
+            cur = await c.execute(
+                """
+                SELECT id, date, amount, category, subcategory, note
+                FROM expenses
+                WHERE date BETWEEN ? AND ?
+                ORDER BY date DESC, id DESC
+                """,
+                (start_date, end_date),
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in await cur.fetchall()]
     except Exception as e:
         return {"status": "error", "message": f"Error listing expenses: {str(e)}"}
 
 
 @mcp.tool()
-async def summarize(start_date, end_date, category=None):
+async def summarize(
+    start_date: str,
+    end_date: str,
+    category: str | None = None,
+) -> list[dict] | dict:
     '''Summarize expenses by category within an inclusive date range.'''
     try:
-        return await asyncio.to_thread(_summarize_expenses, start_date, end_date, category)
+        async with aiosqlite.connect(DB_PATH) as c:
+            query = """
+                SELECT category, SUM(amount) AS total_amount, COUNT(*) as count
+                FROM expenses
+                WHERE date BETWEEN ? AND ?
+            """
+            params = [start_date, end_date]
+
+            if category:
+                query += " AND category = ?"
+                params.append(category)
+
+            query += " GROUP BY category ORDER BY total_amount DESC"
+
+            cur = await c.execute(query, params)
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in await cur.fetchall()]
     except Exception as e:
         return {"status": "error", "message": f"Error summarizing expenses: {str(e)}"}
 
 
 @mcp.resource("expense:///categories", mime_type="application/json")
-def categories():
+def categories() -> str:
     try:
         default_categories = {
             "categories": [
@@ -152,5 +146,6 @@ def categories():
         return f'{{"error": "Could not load categories: {str(e)}"}}'
 
 
+# Start the server
 if __name__ == "__main__":
-    mcp.run()
+    mcp.run(transport="http", host="0.0.0.0", port=8000)
